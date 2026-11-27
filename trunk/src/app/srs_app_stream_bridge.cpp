@@ -43,6 +43,16 @@ srs_error_t SrsFrameToRtmpBridge::on_publish()
 {
     srs_error_t err = srs_success;
 
+    // Soft-handoff path: a publisher (e.g. SrsMpegtsSrtConn) kicked the
+    // testpattern and the victim already released. The pipeline is still
+    // alive, so only swap the source id and prime PTS re-basing.
+    if (source_->takeover_pending() && source_->takeover_consumed()) {
+        if ((err = source_->complete_takeover_handoff(_srs_context->get_id())) != srs_success) {
+            return srs_error_wrap(err, "source takeover handoff");
+        }
+        return err;
+    }
+
     // TODO: FIXME: Should sync with bridge?
     if ((err = source_->on_publish()) != srs_success) {
         return srs_error_wrap(err, "source publish");

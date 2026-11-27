@@ -23,6 +23,7 @@ using namespace std;
 #include <srs_app_statistic.hpp>
 #include <srs_protocol_rtmp_stack.hpp>
 #include <srs_kernel_utility.hpp>
+#include <srs_protocol_utility.hpp>
 
 SrsSrtConnection::SrsSrtConnection(srs_srt_t srt_fd)
 {
@@ -375,10 +376,52 @@ srs_error_t SrsMpegtsSrtConn::acquire_publish()
         return srs_error_new(ERROR_SRT_SOURCE_BUSY, "srt stream %s busy", req_->get_stream_url().c_str());
     }
 
+    // Parse the publisher role from the streamid's role= arg, same semantic as
+    // the RTMP ?role= arg: empty or "primary" is a real publisher (iPhone cam),
+    // "testpattern" is a replacement publisher that a primary may kick.
+    std::map<std::string, std::string> query;
+    srs_parse_query_string(req_->param, query);
+    string role = query["role"];
+    bool incoming_is_primary = role.empty() || role == "primary";
+    bool was_takeover = false;
+
+    // The takeover only makes sense when SRT feeds the live source, otherwise
+    // we'd kick the testpattern and leave the RTMP side empty.
+    bool bridge_to_rtmp = _srs_config->get_srt_to_rtmp(req_->vhost) && !_srs_config->get_vhost_is_edge(req_->vhost);
+
     // Check rtmp stream is busy.
     SrsSharedPtr<SrsLiveSource> live_source = _srs_sources->fetch(req_);
     if (live_source.get() && !live_source->can_publish(false)) {
-        return srs_error_new(ERROR_SYSTEM_STREAM_BUSY, "live_source stream %s busy", req_->get_stream_url().c_str());
+        // Busy. See if takeover policy authorizes a kick, see SrsRtmpConn::acquire_publish.
+        string policy = _srs_config->get_publish_takeover_policy(req_->vhost);
+        bool current_is_testpattern = live_source->publisher_role() == "testpattern";
+        bool can_takeover = (policy == "priority"
+                          && bridge_to_rtmp
+                          && incoming_is_primary
+                          && current_is_testpattern
+                          && live_source->publisher_conn() != NULL);
+        if (!can_takeover) {
+            return srs_error_new(ERROR_SYSTEM_STREAM_BUSY, "live_source stream %s busy", req_->get_stream_url().c_str());
+        }
+
+        // Arm the soft handoff, expire the victim and wait until it ran through
+        // its soft release. SrsFrameToRtmpBridge::on_publish then completes the
+        // handoff instead of restarting the source pipeline.
+        ISrsExpire* victim = live_source->publisher_conn();
+        srs_trace("takeover: srt kicking testpattern publisher on stream=%s", req_->get_stream_url().c_str());
+        live_source->arm_takeover_handoff();
+        victim->expire();
+
+        srs_utime_t deadline = srs_get_system_time() + 500 * SRS_UTIME_MILLISECONDS;
+        while (!live_source->takeover_consumed() && srs_get_system_time() < deadline) {
+            srs_usleep(5 * SRS_UTIME_MILLISECONDS);
+        }
+        if (!live_source->takeover_consumed()) {
+            return srs_error_new(ERROR_SYSTEM_STREAM_BUSY,
+                                 "srt: takeover timed out, stream %s", req_->get_stream_url().c_str());
+        }
+
+        was_takeover = true;
     }
 
     if ((err = _srs_sources->fetch_or_create(req_, _srs_hybrid->srs()->instance(), live_source)) != srs_success) {
@@ -436,7 +479,7 @@ srs_error_t SrsMpegtsSrtConn::acquire_publish()
             srs_warn("disable RTMP to WebRTC for edge vhost=%s", req_->vhost.c_str());
         }
 
-        if (rtc.get() && rtmp_to_rtc) {
+        if (rtc.get() && rtmp_to_rtc && !was_takeover) {
             bridge->append(new SrsFrameToRtcBridge(rtc));
         }
 #endif
@@ -451,6 +494,12 @@ srs_error_t SrsMpegtsSrtConn::acquire_publish()
 
     if ((err = srt_source_->on_publish()) != srs_success) {
         return srs_error_wrap(err, "srt source publish");
+    }
+
+    // Register as the live source publisher so a later primary may kick us if
+    // we're a testpattern. The bridge's on_unpublish clears it on release.
+    if (srt_to_rtmp) {
+        live_source->set_publisher(this, role);
     }
 
     return err;
