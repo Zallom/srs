@@ -552,3 +552,28 @@ VOID TEST(ServiceSRTTest, Encrypt)
 // TODO: FIXME: add mpegts conn test
 // set srt option, recv srt client, get srt client opt and check.
 
+
+// Blackmagic Camera / Blackmagic encoders: key in `u`, no `r`, no `m`.
+VOID TEST(ProtocolSrtTest, SrtGetStreamInfoBlackmagic)
+{
+    if (true) {
+        SrtMode mode; string vhost; string subpath;
+        EXPECT_TRUE(srs_srt_streamid_info("#!::bmd_uuid=C0DA038B-0EE8-4D05-BE15-BDA05D64F9CC,bmd_name=iPhone,u=cam3", mode, vhost, subpath));
+        EXPECT_EQ(SrtModePush, mode);
+        EXPECT_STREQ("", vhost.c_str());
+        EXPECT_STREQ("cam3", subpath.c_str());
+    }
+
+    if (true) {
+        SrtMode mode; string vhost; string subpath;
+        EXPECT_TRUE(srs_srt_streamid_info("#!::bmd_uuid=X,bmd_name=iPhone,u=live/cam3", mode, vhost, subpath));
+        EXPECT_EQ(SrtModePush, mode);
+        EXPECT_STREQ("live/cam3", subpath.c_str());
+    }
+
+    // Without bmd_* the `u` key keeps its legacy meaning (a plain param).
+    if (true) {
+        SrtMode mode; string vhost; string subpath;
+        EXPECT_FALSE(srs_srt_streamid_info("#!::u=cam3", mode, vhost, subpath));
+    }
+}

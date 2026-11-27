@@ -45,6 +45,25 @@ bool srs_srt_streamid_info(const std::string& streamid, SrtMode& mode, std::stri
 
     std::map<std::string, std::string> query;
     srs_parse_query_string(real_streamid, query);
+
+    // Blackmagic Camera (iOS) and other Blackmagic encoders send their own
+    // streamid: the stream key in `u` (the SRT access-control "user" key),
+    // device info in `bmd_uuid` / `bmd_name`, and neither `r` nor `m`, like:
+    //      #!::bmd_uuid=C0DA038B-...,bmd_name=iPhone,u=cam3
+    // Such a device only ever publishes: map `u` to the resource and default
+    // the mode to publish. The bmd_* and u keys are dropped from the params.
+    bool blackmagic = query.count("bmd_uuid") || query.count("bmd_name");
+    if (blackmagic) {
+        if (!query.count("r") && query.count("u")) {
+            query["r"] = query["u"];
+        }
+        if (!query.count("m")) {
+            query["m"] = "publish";
+        }
+        query.erase("bmd_uuid");
+        query.erase("bmd_name");
+        query.erase("u");
+    }
     for (std::map<std::string, std::string>::iterator it = query.begin(); it != query.end(); ++it) {
         if (it->first == "h") {
             std::string host = it->second;
